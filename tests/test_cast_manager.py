@@ -7,8 +7,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from quiosco.cast_manager import (
+    BACKDROP_APP_ID,
     CastManager,
     DASHCAST_APP_ID,
+    DEFAULT_MEDIA_RECEIVER_APP_ID,
     DASHCAST_LAUNCH_GRACE_SECONDS,
     DISPLAY_HEARTBEAT_TIMEOUT_SECONDS,
     FALLBACK_AFTER_FAILURES,
@@ -34,10 +36,18 @@ class FakeChromecast:
         self.media_controller = FakeMediaController()
         self.disconnected = False
         self.disconnect_calls = 0
+        self.quit_calls = 0
+        self.status = SimpleNamespace(
+            display_name=None, status_text=None, session_id=None
+        )
 
     @property
     def app_id(self):
         return self._app_id
+
+    def quit_app(self):
+        self.quit_calls += 1
+        self._app_id = BACKDROP_APP_ID
 
     def wait(self, timeout=None):
         return None
@@ -433,7 +443,7 @@ class CastManagerWatchdogTests(unittest.IsolatedAsyncioTestCase):
         self.state.last_display_launch_monotonic = (
             time.monotonic() - DASHCAST_LAUNCH_GRACE_SECONDS - 1
         )
-        self.state._chromecast = FakeChromecast(app_id="OTHER_APP", is_connected=True)
+        self.state._chromecast = FakeChromecast(app_id=BACKDROP_APP_ID, is_connected=True)
         self.state._dashcast = object()
 
         launch_calls = []
@@ -552,7 +562,7 @@ class CastManagerFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.state.last_display_launch_monotonic = (
             time.monotonic() - DASHCAST_LAUNCH_GRACE_SECONDS - 1
         )
-        self.state._chromecast = FakeChromecast(app_id="OTHER_APP", is_connected=True)
+        self.state._chromecast = FakeChromecast(app_id=BACKDROP_APP_ID, is_connected=True)
         self.state._dashcast = object()
 
     async def test_watchdog_activates_fallback_after_consecutive_failures(self):
@@ -753,3 +763,69 @@ class CastManagerHeartbeatTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(launch_calls, [])
         self.assertFalse(self.state.display_ready)
+
+
+class CastManagerForeignAppTests(unittest.IsolatedAsyncioTestCase):
+    """Alguien castea Spotify/YouTube a una pantalla que esta rotando."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        config_path = Path(self.tmpdir.name) / "config.json"
+        write_config(config_path)
+        self.manager = CastManager(config_path=str(config_path), proxy_base="http://testserver")
+        self.state = self.manager.states["cc1"]
+        self.state.connected = True
+        self.state.rotating = True
+        self.state.display_launched = True
+        self.state.last_display_launch_monotonic = (
+            time.monotonic() - DASHCAST_LAUNCH_GRACE_SECONDS - 1
+        )
+        self.state._dashcast = object()
+        self.launch_calls = []
+        self.manager.launch_display = lambda cc_id: self.launch_calls.append(cc_id) or True
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    async def test_foreign_app_is_quit_and_display_relaunched(self):
+        cc = FakeChromecast(app_id="CC32E753", is_connected=True)
+        cc.status = SimpleNamespace(
+            display_name="Spotify", status_text="Enviando contenido: X", session_id="s1"
+        )
+        self.state._chromecast = cc
+        self.state.dashcast_failures = 2
+
+        with self.assertLogs("quiosco.cast_manager", level="WARNING") as logs:
+            await self.manager.ensure_device("cc1")
+
+        self.assertEqual(cc.quit_calls, 1)
+        self.assertEqual(self.launch_calls, ["cc1"])
+        self.assertEqual(self.state.dashcast_failures, 0)
+        self.assertFalse(self.state.fallback_active)
+        self.assertIn("Spotify", self.state.last_error)
+        self.assertTrue(any("session_id=s1" in line for line in logs.output))
+
+    async def test_foreign_app_is_quit_even_in_fallback(self):
+        self.state._chromecast = FakeChromecast(app_id="233637DE", is_connected=True)
+        self.state.fallback_active = True
+
+        await self.manager.ensure_device("cc1")
+
+        self.assertEqual(self.state._chromecast.quit_calls, 1)
+        self.assertFalse(self.state.fallback_active)
+        self.assertEqual(self.launch_calls, ["cc1"])
+
+    async def test_foreign_app_left_alone_when_not_rotating(self):
+        self.state.rotating = False
+        self.state._chromecast = FakeChromecast(app_id="CC32E753", is_connected=True)
+
+        await self.manager.ensure_device("cc1")
+
+        self.assertEqual(self.state._chromecast.quit_calls, 0)
+
+    async def test_expected_apps_are_not_quit(self):
+        for app_id in (DASHCAST_APP_ID, DEFAULT_MEDIA_RECEIVER_APP_ID, BACKDROP_APP_ID, None):
+            cc = FakeChromecast(app_id=app_id, is_connected=True)
+            self.state._chromecast = cc
+            await self.manager.ensure_device("cc1")
+            self.assertEqual(cc.quit_calls, 0, app_id)

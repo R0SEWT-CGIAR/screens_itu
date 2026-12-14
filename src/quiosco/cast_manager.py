@@ -28,6 +28,14 @@ _DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.json"
 RUNTIME_STATE_FILENAME = "runtime-state.json"
 
 DASHCAST_APP_ID = "84912283"
+# Apps que quiosco espera ver en un receiver: DashCast, el Default Media
+# Receiver del fallback y el Backdrop (salvapantallas en reposo). Cualquier
+# otra (Spotify, YouTube, Netflix...) es alguien casteando desde la red.
+DEFAULT_MEDIA_RECEIVER_APP_ID = "CC1AD845"
+BACKDROP_APP_ID = "E8C28D3C"
+EXPECTED_APP_IDS = frozenset(
+    {DASHCAST_APP_ID, DEFAULT_MEDIA_RECEIVER_APP_ID, BACKDROP_APP_ID}
+)
 WATCHDOG_INTERVAL_SECONDS = 15.0
 DISCOVERY_COOLDOWN_SECONDS = 60.0
 SUBNET_SCAN_COOLDOWN_SECONDS = 120.0
@@ -878,6 +886,43 @@ class CastManager:
             state.rotating = True
             state.task = asyncio.create_task(self._rotation_loop(state.id))
 
+    @staticmethod
+    def _foreign_app_id(chromecast) -> Optional[str]:
+        app_id = chromecast.app_id
+        if app_id and app_id not in EXPECTED_APP_IDS:
+            return app_id
+        return None
+
+    def _evict_foreign_app(self, state: CastState) -> None:
+        """Cierra la app ajena y vuelve a poner el tablero.
+
+        Deja en el log lo unico que el receiver sabe del intruso (app, que
+        mostraba y la sesion): el Chromecast no registra quien le casteo, asi
+        que para identificarlo hay que cruzar la hora con los logs de red.
+        """
+        chromecast = state._chromecast
+        status = getattr(chromecast, "status", None)
+        app_id = chromecast.app_id
+        logger.warning(
+            "[%s] App ajena en el receiver, se cierra: app_id=%s app=%s texto=%r session_id=%s",
+            state.name,
+            app_id,
+            getattr(status, "display_name", None),
+            getattr(status, "status_text", None),
+            getattr(status, "session_id", None),
+        )
+        state.last_error = f"App ajena cerrada: {getattr(status, 'display_name', None) or app_id}"
+        try:
+            chromecast.quit_app()
+        except Exception as exc:
+            logger.error("[%s] No se pudo cerrar la app ajena: %s", state.name, exc)
+            return
+        # Un intruso no es una falla de DashCast: no debe empujar al fallback.
+        state.dashcast_failures = 0
+        state.fallback_active = False
+        state.display_ready = False
+        self._relaunch_display(state.id)
+
     async def ensure_device(self, cc_id: str) -> None:
         state = self.states.get(cc_id)
         if not state:
@@ -894,6 +939,15 @@ class CastManager:
         self.maybe_autostart_rotation(cc_id)
 
         chromecast = state._chromecast
+
+        # Una app ajena (alguien casteando desde la red) se cierra de una vez
+        # mientras se rota. Relanzar DashCast encima no basta: la app ajena
+        # recupera la pantalla y el watchdog termina en el fallback con el
+        # receiver todavia tomado (incidente Spotify en Sotano, 14-dic-2026).
+        if state.rotating and chromecast and self._foreign_app_id(chromecast):
+            await asyncio.to_thread(self._evict_foreign_app, state)
+            return
+
         now = time.monotonic()
         dashcast_running = bool(chromecast and chromecast.app_id == DASHCAST_APP_ID)
         heartbeat_fresh = (
