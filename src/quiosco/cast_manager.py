@@ -3,6 +3,7 @@ import ipaddress
 import json
 import logging
 import socket
+import threading
 import time
 import urllib.request
 import uuid as uuid_mod
@@ -161,6 +162,13 @@ class CastManager:
         # "nunca", no "en el instante del arranque".
         self._last_discovery_time: float = float("-inf")
         self._last_subnet_scan_time: float = float("-inf")
+        # El watchdog revisa cada pantalla en su propia tarea, asi que el
+        # recovery de dos pantallas puede correr a la vez en hilos distintos.
+        # Estos candados cuidan lo unico que comparten: los dos cooldowns de
+        # arriba y el archivo de estado runtime.
+        self._discovery_lock = threading.Lock()
+        self._subnet_scan_lock = threading.Lock()
+        self._runtime_state_lock = threading.Lock()
         self._link_availability: dict[str, tuple[float, bool]] = {}
         self.states: dict[str, CastState] = {}
         overrides = self._load_runtime_state()
@@ -721,6 +729,13 @@ class CastManager:
         return True, None
 
     def _discover_by_name(self, name: str) -> Optional[tuple[str, int]]:
+        # Un discovery a la vez. Con dos pantallas caidas, la segunda espera a
+        # que termine el de la primera y ahi cae en el cooldown: lo mismo que
+        # pasaba cuando el watchdog las revisaba en fila.
+        with self._discovery_lock:
+            return self._discover_by_name_locked(name)
+
+    def _discover_by_name_locked(self, name: str) -> Optional[tuple[str, int]]:
         if time.monotonic() - self._last_discovery_time < DISCOVERY_COOLDOWN_SECONDS:
             return None
 
@@ -776,9 +791,12 @@ class CastManager:
         """Fallback del mDNS: barre el /24 de la última IP conocida buscando el puerto
         de Cast y confirma identidad por eureka_info. Necesario porque el mDNS es
         multicast de segmento y no cruza subredes (el servidor puede estar en otra)."""
-        if time.monotonic() - self._last_subnet_scan_time < SUBNET_SCAN_COOLDOWN_SECONDS:
-            return None
-        self._last_subnet_scan_time = time.monotonic()
+        # Mirar el cooldown y reclamarlo va en un solo paso: si dos pantallas
+        # caidas llegan juntas, solo una barre la subred.
+        with self._subnet_scan_lock:
+            if time.monotonic() - self._last_subnet_scan_time < SUBNET_SCAN_COOLDOWN_SECONDS:
+                return None
+            self._last_subnet_scan_time = time.monotonic()
 
         try:
             if ipaddress.ip_address(last_host).version != 4:
@@ -822,19 +840,23 @@ class CastManager:
     def _persist_host_update(self, state: CastState) -> None:
         """Guarda la IP/puerto descubiertos en el estado runtime, no en config.json."""
         try:
-            try:
-                with open(self.runtime_state_path) as f:
-                    data = json.load(f)
-                if not isinstance(data, dict):
+            # Leer, modificar y escribir va bajo candado: si dos pantallas se
+            # redescubren a la vez (todas con IP nueva tras un corte de luz),
+            # sin el una pisaria la entrada de la otra.
+            with self._runtime_state_lock:
+                try:
+                    with open(self.runtime_state_path) as f:
+                        data = json.load(f)
+                    if not isinstance(data, dict):
+                        data = {}
+                except (FileNotFoundError, json.JSONDecodeError):
                     data = {}
-            except (FileNotFoundError, json.JSONDecodeError):
-                data = {}
-            chromecasts = data.setdefault("chromecasts", {})
-            chromecasts[state.id] = {"host": state.host, "port": state.port}
-            self.runtime_state_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(self.runtime_state_path, "w") as f:
-                json.dump(data, f, indent=2)
-                f.write("\n")
+                chromecasts = data.setdefault("chromecasts", {})
+                chromecasts[state.id] = {"host": state.host, "port": state.port}
+                self.runtime_state_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.runtime_state_path, "w") as f:
+                    json.dump(data, f, indent=2)
+                    f.write("\n")
             logger.info(
                 "runtime-state actualizado: %s -> %s:%d", state.name, state.host, state.port
             )
@@ -1034,20 +1056,47 @@ class CastManager:
         if state.display_ready:
             state.dashcast_failures = 0
 
+    async def _ensure_device_guarded(self, cc_id: str) -> None:
+        """Una revision del watchdog: un error en una pantalla no sale de aqui."""
+        try:
+            await self.ensure_device(cc_id)
+        except Exception as exc:
+            state = self.states[cc_id]
+            state.last_error = str(exc)
+            logger.exception("Error en watchdog de %s: %s", state.name, exc)
+
     async def watchdog_loop(self, interval_seconds: float = WATCHDOG_INTERVAL_SECONDS) -> None:
+        """Revisa cada pantalla en su propia tarea, una vez por tick.
+
+        Antes las revisaba en fila, y recuperar una pantalla caida tarda: 10 s
+        de handshake, 8 s de discovery mDNS y ~7 s de barrido de subred. Todo
+        ese rato las demas quedaban sin mirar, y un DashCast cerrado tardaba
+        el doble en volver (15-dic-2026: con Entrada fuera de la red, Interior
+        y Sotano pasaban hasta 32 s en el Backdrop en vez de un tick).
+
+        Una pantalla cuya revision anterior sigue en curso se salta ese tick:
+        asi nunca hay dos recoveries del mismo aparato a la vez.
+        """
         logger.info("Watchdog de Chromecast iniciado (intervalo=%ss)", interval_seconds)
+        in_flight: dict[str, asyncio.Task] = {}
         try:
             while True:
-                for cc_id in self.states:
-                    try:
-                        await self.ensure_device(cc_id)
-                    except Exception as exc:
-                        state = self.states[cc_id]
-                        state.last_error = str(exc)
-                        logger.exception("Error en watchdog de %s: %s", state.name, exc)
+                for cc_id in list(self.states):
+                    previous = in_flight.get(cc_id)
+                    if previous is not None and not previous.done():
+                        continue
+                    in_flight[cc_id] = asyncio.create_task(
+                        self._ensure_device_guarded(cc_id)
+                    )
                 await asyncio.sleep(interval_seconds)
         except asyncio.CancelledError:
             logger.info("Watchdog de Chromecast cancelado")
+        finally:
+            pending = [task for task in in_flight.values() if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
     def start_watchdog_task(self, interval_seconds: float = WATCHDOG_INTERVAL_SECONDS) -> asyncio.Task:
         return asyncio.create_task(self.watchdog_loop(interval_seconds))

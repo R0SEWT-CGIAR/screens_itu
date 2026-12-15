@@ -1,5 +1,7 @@
+import asyncio
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -829,3 +831,222 @@ class CastManagerForeignAppTests(unittest.IsolatedAsyncioTestCase):
             self.state._chromecast = cc
             await self.manager.ensure_device("cc1")
             self.assertEqual(cc.quit_calls, 0, app_id)
+
+
+class CastManagerWatchdogLoopTests(unittest.IsolatedAsyncioTestCase):
+    """El loop del watchdog: cada pantalla se revisa sin esperar a las demas."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        config_path = Path(self.tmpdir.name) / "config.json"
+        write_config(config_path)
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        cfg["chromecasts"].append(
+            {
+                "id": "cc2",
+                "name": "Otra pantalla",
+                "host": "127.0.0.2",
+                "port": 8009,
+                "uuid": "00000000-0000-0000-0000-000000000002",
+            }
+        )
+        config_path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.manager = CastManager(config_path=str(config_path), proxy_base="http://testserver")
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    async def _wait_until(self, condition, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() > deadline:
+                self.fail("el watchdog no llego a la condicion esperada")
+            await asyncio.sleep(0.005)
+
+    async def _stop(self, task):
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def test_pantalla_en_recovery_no_frena_a_las_demas(self):
+        calls = {"cc1": 0, "cc2": 0}
+        never = asyncio.Event()
+        cancelled = []
+
+        async def fake_ensure(cc_id):
+            calls[cc_id] += 1
+            if cc_id == "cc1":
+                try:
+                    await never.wait()  # un recovery que no termina
+                except asyncio.CancelledError:
+                    cancelled.append(cc_id)
+                    raise
+
+        self.manager.ensure_device = fake_ensure
+        task = asyncio.create_task(self.manager.watchdog_loop(interval_seconds=0.01))
+        try:
+            await self._wait_until(lambda: calls["cc2"] >= 3)
+            # cc1 sigue en su primera revision: no se le encima una segunda.
+            self.assertEqual(calls["cc1"], 1)
+        finally:
+            await self._stop(task)
+
+        # Al parar el watchdog, la revision que seguia en curso se cancela con el.
+        self.assertEqual(cancelled, ["cc1"])
+
+    async def test_pantalla_vuelve_al_ciclo_cuando_termina_su_revision(self):
+        calls = {"cc1": 0, "cc2": 0}
+        release = asyncio.Event()
+
+        async def fake_ensure(cc_id):
+            calls[cc_id] += 1
+            if cc_id == "cc1" and calls["cc1"] == 1:
+                await release.wait()
+
+        self.manager.ensure_device = fake_ensure
+        task = asyncio.create_task(self.manager.watchdog_loop(interval_seconds=0.01))
+        try:
+            await self._wait_until(lambda: calls["cc2"] >= 2)
+            self.assertEqual(calls["cc1"], 1)
+            release.set()
+            await self._wait_until(lambda: calls["cc1"] >= 3)
+        finally:
+            await self._stop(task)
+
+    async def test_error_en_una_pantalla_no_tumba_el_watchdog(self):
+        calls = {"cc1": 0, "cc2": 0}
+
+        async def fake_ensure(cc_id):
+            calls[cc_id] += 1
+            if cc_id == "cc1":
+                raise RuntimeError("boom")
+
+        self.manager.ensure_device = fake_ensure
+        with self.assertLogs("quiosco.cast_manager", level="ERROR"):
+            task = asyncio.create_task(self.manager.watchdog_loop(interval_seconds=0.01))
+            try:
+                await self._wait_until(lambda: calls["cc1"] >= 2 and calls["cc2"] >= 2)
+            finally:
+                await self._stop(task)
+
+        self.assertEqual(self.manager.states["cc1"].last_error, "boom")
+        self.assertIsNone(self.manager.states["cc2"].last_error)
+
+    async def test_dashcast_cerrado_se_relanza_aunque_otra_pantalla_este_caida(self):
+        """El caso del 15-dic-2026, con el ensure_device real.
+
+        cc1 esta fuera de la red y su reconexion se queda esperando el
+        handshake; a cc2 le cerraron DashCast. cc2 tiene que volver en un tick,
+        sin esperar a que cc1 termine.
+        """
+        handshake = threading.Event()
+        connect_calls = []
+
+        def slow_connect(state):
+            connect_calls.append(state.id)
+            handshake.wait(timeout=10)
+            return False
+
+        launch_calls = []
+
+        def fake_launch(cc_id):
+            launch_calls.append(cc_id)
+            return True
+
+        self.manager._connect_state = slow_connect
+        self.manager._discover_by_name = lambda name: None
+        self.manager._scan_subnet_for_device = lambda name, host, port: None
+        self.manager.launch_display = fake_launch
+
+        cc2 = self.manager.states["cc2"]
+        cc2.connected = True
+        cc2.rotating = True
+        cc2.display_launched = True
+        cc2.last_display_launch_monotonic = (
+            time.monotonic() - DASHCAST_LAUNCH_GRACE_SECONDS - 1
+        )
+        cc2._chromecast = FakeChromecast(app_id=BACKDROP_APP_ID, is_connected=True)
+        cc2._dashcast = object()
+
+        task = asyncio.create_task(self.manager.watchdog_loop(interval_seconds=0.01))
+        try:
+            await self._wait_until(lambda: "cc2" in launch_calls)
+            # cc1 sigue colgada en su unico intento de reconexion.
+            self.assertEqual(connect_calls, ["cc1"])
+            self.assertFalse(handshake.is_set())
+        finally:
+            handshake.set()  # suelta el hilo de reconexion antes de cerrar el loop
+            await self._stop(task)
+
+
+class CastManagerConcurrentRecoveryTests(unittest.TestCase):
+    """Lo que comparten dos recoveries que ahora pueden correr a la vez."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.config_path = Path(self.tmpdir.name) / "config.json"
+        write_config(self.config_path)
+        self.state_path = Path(self.tmpdir.name) / "data" / "runtime-state.json"
+        self.manager = CastManager(
+            config_path=str(self.config_path),
+            proxy_base="http://testserver",
+            runtime_state_path=str(self.state_path),
+        )
+
+    def tearDown(self):
+        self.tmpdir.cleanup()
+
+    def test_dos_discoveries_a_la_vez_corren_uno_solo(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def slow_discover(**kwargs):
+            calls.append(kwargs["friendly_names"])
+            started.set()
+            release.wait(timeout=10)
+            return ([], FakeDiscoveryBrowser())
+
+        with patch(
+            "quiosco.cast_manager.pychromecast.discovery.discover_listed_chromecasts",
+            side_effect=slow_discover,
+        ):
+            first = threading.Thread(
+                target=self.manager._discover_by_name, args=("Test Chromecast",)
+            )
+            second = threading.Thread(
+                target=self.manager._discover_by_name, args=("Otra pantalla",)
+            )
+            first.start()
+            self.assertTrue(started.wait(timeout=5))
+            second.start()
+            # El segundo queda esperando al primero, no arranca un discovery propio.
+            second.join(timeout=0.2)
+            self.assertTrue(second.is_alive())
+            release.set()
+            first.join(timeout=5)
+            second.join(timeout=5)
+
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        # Al terminar el primero, el segundo cae en el cooldown.
+        self.assertEqual(calls, [["Test Chromecast"]])
+
+    def test_persistir_hosts_a_la_vez_no_pierde_ninguno(self):
+        count = 16
+        barrier = threading.Barrier(count)
+
+        def persist(index):
+            state = SimpleNamespace(
+                id=f"cc{index}", name=f"Pantalla {index}", host=f"10.0.0.{index}", port=8009
+            )
+            barrier.wait(timeout=5)
+            self.manager._persist_host_update(state)
+
+        threads = [threading.Thread(target=persist, args=(i,)) for i in range(count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+
+        saved = json.loads(self.state_path.read_text(encoding="utf-8"))["chromecasts"]
+        self.assertEqual(set(saved), {f"cc{i}" for i in range(count)})
